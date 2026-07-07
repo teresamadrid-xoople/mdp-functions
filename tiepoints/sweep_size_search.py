@@ -44,6 +44,8 @@ CORRELATION_THRESHOLD = tp.CORRELATION_THRESHOLD
 MARGIN = tp.MARGIN
 CONSTANT_HEIGHT = tp.CONSTANT_HEIGHT
 SUBPIXEL = tp.SUBPIXEL
+CE90 = tp.CE90                      # injected coarse-geolocation error [m]
+SEED = tp.SEED                      # RNG seed for the injected error
 
 OUTPUT_CSV = str(Path(__file__).parent.parent / 'output' / 'tiepoints_size_search_stats.csv')
 
@@ -61,7 +63,8 @@ if __name__ == '__main__':
 
         header = (f'{"chip":>5} {"radius":>6} {"window":>7} {"extr":>5} {"valid":>6} '
                   f'{"rate":>6} {"corr_mean":>9} {"corr_min":>8} '
-                  f'{"resid_RMSE":>10} {"resid_max":>9} {"time_s":>7} {"GCP/s":>7}')
+                  f'{"resid_RMSE":>10} {"resid_max":>9} {"time_s":>7} {"GCP/s":>7} '
+                  f'{"rpc_ms":>7} {"rpc_rmse":>8}')
         print(header)
         print('-' * len(header))
 
@@ -77,6 +80,9 @@ if __name__ == '__main__':
             for radius in SEARCH_RADII:
                 window = 2 * (chip // 2 + radius)
 
+                rng = np.random.default_rng(SEED)
+                ref_pixel_area = abs(ctx['ref_gt'][1] * ctx['ref_gt'][5]
+                                     - ctx['ref_gt'][2] * ctx['ref_gt'][4])
                 t0 = time.perf_counter()
                 matches = tp.match_gcps(
                     ctx['sensor_band'], ctx['sensor_ds'], gcps,
@@ -85,11 +91,24 @@ if __name__ == '__main__':
                     search_radius=radius,
                     correlation_threshold=CORRELATION_THRESHOLD,
                     subpixel=SUBPIXEL,
+                    ce90=CE90, ref_pixel_area=ref_pixel_area, rng=rng,
                 )
                 elapsed = time.perf_counter() - t0
 
                 valid = matches['valid']
                 n_valid = int(valid.sum())
+
+                # RPC fit on the valid tie points (timed separately), as in the worker
+                rpc_sec = 0.0
+                fit_rmse = float('nan')
+                if n_valid >= tp._RPC_MIN_GCPS:
+                    h_v = tp.sample_dem_heights(ctx['dem_path'], gcps['lon'][valid],
+                                                gcps['lat'][valid], CONSTANT_HEIGHT)
+                    t1 = time.perf_counter()
+                    rpc = tp.fit_rpc(gcps['lon'][valid], gcps['lat'][valid], h_v,
+                                     matches['matched_rows'][valid], matches['matched_cols'][valid])
+                    rpc_sec = time.perf_counter() - t1
+                    fit_rmse = rpc['fit_rmse_px']
                 corr = matches['correlation'][valid]
                 dr, dc = residuals_vs_prediction(gcps, matches, ctx['predictor'])
                 dist = np.sqrt(dr ** 2 + dc ** 2) if dr.size else np.array([np.nan])
@@ -103,7 +122,8 @@ if __name__ == '__main__':
 
                 print(f'{chip:>5} {radius:>6} {window:>7} {n_extr:>5} {n_valid:>6} '
                       f'{rate:>6.2f} {corr_mean:>9.3f} {corr_min:>8.3f} '
-                      f'{resid_rmse:>10.3f} {resid_max:>9.3f} {elapsed:>7.2f} {throughput:>7.1f}')
+                      f'{resid_rmse:>10.3f} {resid_max:>9.3f} {elapsed:>7.2f} {throughput:>7.1f} '
+                      f'{rpc_sec * 1000:>7.1f} {fit_rmse:>8.3f}')
 
                 results.append({
                     'location': location, 'n_gcps': N_GCPS, 'chip_size': chip,
@@ -112,7 +132,10 @@ if __name__ == '__main__':
                     'match_rate': round(rate, 4),
                     'corr_mean': round(corr_mean, 4), 'corr_min': round(corr_min, 4),
                     'resid_rmse_px': round(resid_rmse, 4), 'resid_max_px': round(resid_max, 4),
-                    'time_s': round(elapsed, 3), 'gcps_per_s': round(throughput, 1),
+                    'match_s': round(elapsed, 3), 'gcps_per_s': round(throughput, 1),
+                    'rpc_s': round(rpc_sec, 4),
+                    'rpc_fit_rmse_px': (round(fit_rmse, 4) if fit_rmse == fit_rmse else None),
+                    'total_s': round(elapsed + rpc_sec, 3),
                 })
 
     Path(OUTPUT_CSV).parent.mkdir(parents=True, exist_ok=True)
